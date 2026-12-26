@@ -9,5 +9,7 @@ All notable changes to the OwnPass Safari extension are listed here. The format 
 ### Added
 
 - The Safari extension for macOS.
+- Folders: browse them, make, rename, move and delete them, and choose the folder of an item. A search still looks
+  through the whole vault.
 
 [Unreleased]: https://github.com/ownpass/safari-extension/commits/master
