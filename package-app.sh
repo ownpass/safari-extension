@@ -21,6 +21,6 @@ sed -i '' -E \
 
 # Signed for this Mac only. Publishing needs an Apple developer account.
 xcodebuild -project "${project%/project.pbxproj}" -scheme OwnPass -configuration Release \
-    -derivedDataPath build/derived CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= MARKETING_VERSION="$version" build
+    -derivedDataPath build/derived CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= MARKETING_VERSION="$version" MACOSX_DEPLOYMENT_TARGET=11.0 build
 
 cp -R build/derived/Build/Products/Release/OwnPass.app build/OwnPass.app
