@@ -1,5 +1,6 @@
 import { html, nothing, type TemplateResult } from 'lit';
 import { keyed } from 'lit/directives/keyed.js';
+import { repeat } from 'lit/directives/repeat.js';
 import '@ownpass/design-system';
 import '@ownpass/web-core/ui/auth';
 import { copyText, setClipboardClearer } from '@ownpass/web-core/ui/clipboard';
@@ -26,6 +27,12 @@ setClipboardClearer(() => { void ask({ type: 'copied' }); });
 
 type View = 'vault' | 'item' | 'edit' | 'add' | 'generator' | 'settings' | 'never' | 'server' | 'folder';
 
+/** A menu near the bottom opens below what is visible: scroll until the whole list can be seen. */
+const showMenu = (event: Event): void => {
+    const menu = event.currentTarget as HTMLElement;
+    requestAnimationFrame(() => menu.shadowRoot?.querySelector('.list')?.scrollIntoView({ block: 'nearest' }));
+};
+
 /** The address typed last, kept in case the permission question closes the popup. */
 const PENDING = 'pendingServer';
 
@@ -35,7 +42,7 @@ export class OpPopup extends LightElement {
         types: { state: true }, newType: { state: true }, typeSearch: { state: true },
         detail: { state: true }, shown: { state: true }, code: { state: true },
         busy: { state: true }, address: { state: true }, pending: { state: true }, offerSave: { state: true }, never: { state: true }, deleting: { state: true }, linking: { state: true }, chosen: { state: true },
-        folderId: { state: true }, editing: { state: true },
+        folderId: { state: true }, editing: { state: true }, deletingFolder: { state: true },
     };
 
     declare session: State | null;
@@ -58,14 +65,17 @@ export class OpPopup extends LightElement {
     declare pending: PendingSave | null;
     declare offerSave: boolean;
     declare never: string[];
-    declare deleting: boolean;
+    /** The item the person is asked about before it is deleted or removed. */
+    declare deleting: ItemDetail | null;
     /** The person is choosing a saved login to use on this site too, and then confirming it. */
     declare linking: boolean;
     declare chosen: ItemSummary | null;
     /** The folder on screen, null for the whole vault. */
     declare folderId: string | null;
     /** The folder being made or changed. */
-    declare editing: { id: string | null; parent: string | null; deleting: boolean } | null;
+    declare editing: { id: string | null; parent: string | null } | null;
+    /** The folder the person is asked about before it is deleted. */
+    declare deletingFolder: FolderSummary | null;
     private tabId: number | null = null;
     /** Asked once per item while the popup is open. */
     private readonly icons = new Map<string, Promise<string | null>>();
@@ -82,11 +92,12 @@ export class OpPopup extends LightElement {
         this.pending = null;
         this.offerSave = false;
         this.never = [];
-        this.deleting = false;
+        this.deleting = null;
         this.linking = false;
         this.chosen = null;
         this.folderId = null;
         this.editing = null;
+        this.deletingFolder = null;
         this.types = [];
         this.newType = null;
         this.typeSearch = '';
@@ -282,7 +293,8 @@ export class OpPopup extends LightElement {
 
         return html`<div class="popup">${this.renderTop(session)}<div class="popup-body">${this.renderView(session)}</div>
             ${this.view === 'vault' && session.status === 'unlocked' && !this.pending && !this.linking ? html`<button type="button" class="add" aria-label="Add item" title="Add item" @click=${() => void this.startAdd()}>${icons.add}</button>` : nothing}
-            ${setup ? nothing : this.renderTabs()}</div>`;
+            ${setup ? nothing : this.renderTabs()}</div>
+            ${session.status === 'unlocked' ? html`${this.renderDeleting()}${this.renderDeletingFolder()}` : nothing}`;
     }
 
     private renderView(session: State): TemplateResult {
@@ -336,7 +348,7 @@ export class OpPopup extends LightElement {
         await this.guarded(async () => {
             this.detail = await ask({ type: 'item', itemId: id });
             this.shown = new Set();
-            this.deleting = false;
+            this.deleting = null;
             this.code = '';
             this.view = 'item';
             await this.tick();
@@ -355,28 +367,45 @@ export class OpPopup extends LightElement {
         const fields: ItemField[] = [...item.type.fields, ...Object.keys(item.fields).filter((n) => !known.has(n)).map((name) => ({ name, label: name }))];
 
         return html`<div class="popup-pad fields">${fields.filter((f) => item.fields[f.name]).map((f) => this.renderValue(f, item.fields[f.name]!))}
-            ${this.list?.folders.length ? keyed(item.folder, html`<op-select label="Folder" .options=${this.folderOptions()} .value=${item.folder ?? 'root'}
+            ${item.canEdit ? this.renderFiledIn(item) : this.list?.folders.length ? keyed(item.folder, html`<op-select label="Folder" .options=${this.folderOptions()} .value=${item.folder ?? 'root'}
                 @op-change=${(e: CustomEvent<{ value: string }>) => this.move(item, e.detail.value === 'root' ? null : e.detail.value)}></op-select>`) : nothing}
             ${this.error ? html`<op-notice variant="error">${this.error}</op-notice>` : nothing}
             ${item.canEdit ? html`<op-button block variant="quiet" @click=${() => { this.view = 'edit'; this.error = ''; }}>Edit</op-button>` : nothing}
-            <op-button block variant="subtle" @click=${() => { this.deleting = true; }}>${item.owner ? 'Delete' : 'Remove'}</op-button>
-            ${this.renderDeleting(item)}</div>`;
+            <op-button block variant="subtle" @click=${() => { this.deleting = item; }}>${item.owner ? 'Delete' : 'Remove'}</op-button></div>`;
     }
 
-    private renderDeleting(item: ItemDetail): TemplateResult {
-        const close = () => { this.deleting = false; };
+    private renderFiledIn(item: ItemDetail): TemplateResult | typeof nothing {
+        const folder = this.list?.folders.find((f) => f.id === item.folder);
 
-        return html`<op-dialog ?open=${this.deleting} heading=${item.owner ? 'Delete this item?' : 'Remove this item?'} @op-close=${close}>
-            <p>${item.owner ? `"${item.name}" is deleted for you and for everyone it was shared with. This cannot be undone.`
-                : `"${item.name}" disappears from your list. Its owner keeps it.`}</p>
+        return folder ? html`<op-data-row label="Folder">${folder.path}</op-data-row>` : nothing;
+    }
+
+    private renderDeleting(): TemplateResult {
+        const item = this.deleting;
+        const close = () => { this.deleting = null; };
+        const verb = item?.owner === false ? 'Remove' : 'Delete';
+
+        return html`<op-dialog ?open=${item !== null} heading=${`${verb} this item?`} @op-close=${close}>
+            <p>${item?.owner === false ? `"${item.name}" disappears from your list. Its owner keeps it.`
+                : `"${item?.name}" is deleted for you and for everyone it was shared with. This cannot be undone.`}</p>
             <op-button slot="actions" variant="quiet" @click=${close}>Cancel</op-button>
-            <op-button slot="actions" variant="danger" ?disabled=${this.busy} @click=${() => this.removeItem(item)}>${item.owner ? 'Delete' : 'Remove'}</op-button></op-dialog>`;
+            <op-button slot="actions" variant="danger" ?disabled=${this.busy} @click=${() => { if (item) this.removeItem(item); }}>${verb}</op-button></op-dialog>`;
+    }
+
+    /** From the list: the item is opened and its edit screen shown at once. */
+    private async editItem(id: string): Promise<void> {
+        await this.openItem(id);
+        if (this.view === 'item' && this.detail?.id === id) this.view = 'edit';
+    }
+
+    private askDelete(id: string): void {
+        void this.guarded(async () => { this.deleting = await ask({ type: 'item', itemId: id }); });
     }
 
     private removeItem(item: ItemDetail): void {
         void this.guarded(async () => {
             // Closed first, so a failure is shown on the item and not behind the question.
-            this.deleting = false;
+            this.deleting = null;
             await ask({ type: 'delete', itemId: item.id, revision: item.revision });
             this.detail = null;
             this.view = 'vault';
@@ -386,6 +415,7 @@ export class OpPopup extends LightElement {
     }
 
     private move(item: ItemDetail, folder: string | null): void {
+        // Only for an item that cannot be edited: the others are moved on their edit screen.
         // Shown at once: a drop-down that is redrawn with the old folder does not take the new one afterwards.
         this.detail = { ...item, folder };
         void this.guarded(async () => {
@@ -406,7 +436,8 @@ export class OpPopup extends LightElement {
     }
 
     private editFolder(id: string | null): void {
-        this.editing = { id, parent: id === null ? this.folderId : this.folder?.parent ?? null, deleting: false };
+        const parent = id === null ? this.folderId : this.list?.folders.find((f) => f.id === id)?.parent ?? null;
+        this.editing = { id, parent };
         this.view = 'folder';
         this.error = '';
     }
@@ -418,60 +449,69 @@ export class OpPopup extends LightElement {
         const chosen = String(data.get('parent') ?? 'root');
         const parent = chosen === 'root' ? null : chosen;
         void this.guarded(async () => {
-            let shown = id;
-            if (id === null) shown = await ask({ type: 'createFolder', name, parent });
+            // A new folder is opened. A changed one leaves the person where they were.
+            let made: string | null = null;
+            if (id === null) made = await ask({ type: 'createFolder', name, parent });
             else await ask({ type: 'updateFolder', folderId: id, name, parent });
             await this.load();
-            this.folderId = shown;
+            if (made !== null) this.folderId = made;
             this.view = 'vault';
             toast('Folder saved');
         });
     }
 
-    private deleteFolder(id: string): void {
+    private deleteFolder(folder: FolderSummary): void {
         void this.guarded(async () => {
-            // Closed first, so a failure is shown on the form and not behind the question.
-            this.editing = { ...this.editing!, deleting: false };
-            const up = this.folder?.parent ?? null;
-            await ask({ type: 'removeFolder', folderId: id });
-            this.folderId = up;
-            this.view = 'vault';
+            // Closed first, so a failure is shown on the screen and not behind the question.
+            this.deletingFolder = null;
+            await ask({ type: 'removeFolder', folderId: folder.id });
+            if (this.folderId === folder.id) this.folderId = folder.parent;
             await this.load();
             toast('Folder deleted');
         });
     }
 
     private renderFolderForm(editing: NonNullable<OpPopup['editing']>): TemplateResult {
-        const { id, parent, deleting } = editing;
+        const { id, parent } = editing;
         const folders = this.list?.folders ?? [];
         const name = folders.find((f) => f.id === id)?.name ?? '';
         // A folder cannot go into itself or into what is inside it. The list has each folder before what it holds.
         const without = new Set<string>(id === null ? [] : [id]);
         for (const f of folders) if (f.parent !== null && without.has(f.parent)) without.add(f.id);
-        const close = () => { this.editing = { ...editing, deleting: false }; };
 
         return html`<form class="item-form" @submit=${(e: Event) => this.saveFolder(e, id)}>
             <op-input name="name" label="Name" required maxlength=${MAX_FOLDER_NAME} autofocus .value=${name}></op-input>
             <op-select name="parent" label="Inside" .options=${this.folderOptions(without)} .value=${parent ?? 'root'}></op-select>
             ${this.error ? html`<op-notice variant="error">${this.error}</op-notice>` : nothing}
-            <op-button type="submit" block ?disabled=${this.busy}>${this.busy ? 'Saving...' : 'Save folder'}</op-button>
-            ${id === null ? nothing : html`<op-button block variant="subtle" @click=${() => { this.editing = { ...editing, deleting: true }; }}>Delete folder</op-button>`}</form>
-            ${id === null ? nothing : html`<op-dialog ?open=${deleting} heading="Delete this folder?" @op-close=${close}>
-                <p>What is in "${name}" moves up one level. No items are deleted.</p>
-                <op-button slot="actions" variant="quiet" @click=${close}>Cancel</op-button>
-                <op-button slot="actions" variant="danger" ?disabled=${this.busy} @click=${() => this.deleteFolder(id)}>Delete folder</op-button></op-dialog>`}`;
+            <op-button type="submit" block ?disabled=${this.busy}>${this.busy ? 'Saving...' : 'Save folder'}</op-button></form>`;
+    }
+
+    private renderDeletingFolder(): TemplateResult {
+        const folder = this.deletingFolder;
+        const close = () => { this.deletingFolder = null; };
+
+        return html`<op-dialog ?open=${folder !== null} heading="Delete this folder?" @op-close=${close}>
+            <p>What is in "${folder?.name}" moves up one level. No items are deleted.</p>
+            <op-button slot="actions" variant="quiet" @click=${close}>Cancel</op-button>
+            <op-button slot="actions" variant="danger" ?disabled=${this.busy} @click=${() => { if (folder) this.deleteFolder(folder); }}>Delete folder</op-button></op-dialog>`;
+    }
+
+    private renderFolderMenu(folder: FolderSummary): TemplateResult {
+        return html`<op-menu label=${`Actions for ${folder.name}`} @click=${showMenu}>
+            <button type="button" @click=${() => this.editFolder(folder.id)}>Edit folder</button>
+            <button type="button" danger @click=${() => { this.deletingFolder = folder; this.error = ''; }}>Delete folder</button></op-menu>`;
     }
 
     private renderFolders(folders: FolderSummary[]): TemplateResult {
         const count = (id: string) => this.list?.items.filter((i) => i.folder === id).length ?? 0;
 
-        return html`<div class="entries">${folders.map((f) => html`<op-entry-card entryId=${f.id} heading=${f.name} detail=${count(f.id) === 1 ? '1 item' : `${count(f.id)} items`}
-            @op-select=${() => { this.folderId = f.id; this.error = ''; }}><span slot="icon">${icons.folder}</span></op-entry-card>`)}</div>`;
-    }
-
-    private renderNewFolder(): TemplateResult {
-        return html`<div class="folder-actions"><op-button variant="subtle" size="small" @click=${() => this.editFolder(null)}>New folder</op-button>
-            ${this.folderId === null ? nothing : html`<op-button variant="subtle" size="small" @click=${() => this.editFolder(this.folderId)}>Edit folder</op-button>`}</div>`;
+        // Keyed, so an open menu does not move to another folder when the list changes.
+        return html`<div class="folders-head"><h3>Folders</h3><op-button variant="subtle" size="small" @click=${() => this.editFolder(null)}>New folder</op-button></div>
+            ${folders.length ? html`<div class="entries">${repeat(folders, (f) => f.id, (f) => html`<div class="entry folder" data-name=${f.name}>
+                <button type="button" class="open" @click=${() => { this.folderId = f.id; this.error = ''; }}>
+                    <span class="tile">${icons.folder}</span><span class="text"><strong>${f.name}</strong><small>${count(f.id) === 1 ? '1 item' : `${count(f.id)} items`}</small></span></button>
+                ${this.renderFolderMenu(f)}</div>`)}</div>`
+                : html`<p class="nothing-here">${this.folderId === null ? 'No folders yet.' : 'No folders in this one.'}</p>`}`;
     }
 
     private renderValue(f: ItemField, value: string): TemplateResult {
@@ -500,12 +540,24 @@ export class OpPopup extends LightElement {
         event.preventDefault();
         const data = new FormData(event.target as HTMLFormElement);
         const fields = Object.fromEntries(item.type.fields.map((f) => [f.name, String(data.get(f.name) ?? '').trim()]));
+        const name = String(data.get('title') ?? '');
+        const chosen = String(data.get('folder') ?? item.folder ?? 'root');
+        const folder = chosen === 'root' ? null : chosen;
+        // A move alone leaves the item as it is, so it cannot clash with a change made elsewhere.
+        const changed = name !== item.name || item.type.fields.some((f) => fields[f.name] !== (item.fields[f.name] ?? '').trim());
         await this.guarded(async () => {
-            const { conflict } = await ask({ type: 'update', itemId: item.id, revision: item.revision, name: String(data.get('title') ?? ''), fields });
+            const { conflict } = changed ? await ask({ type: 'update', itemId: item.id, revision: item.revision, name, fields }) : { conflict: false };
+            // The item is saved by now, so failing here must not look like it was not.
+            let moved = true;
+            if (!conflict && folder !== item.folder) {
+                moved = await ask({ type: 'moveItem', itemId: item.id, folder }).then(() => true, () => false);
+                // Back leads to where the item is now, not to the folder it left.
+                if (moved && this.folderId !== null) this.folderId = folder;
+            }
             await this.load();
             if (conflict) this.go('vault');
             else await this.openItem(item.id);
-            toast(conflict ? 'Someone changed this item first. Your version was saved as a copy.' : 'Item saved');
+            toast(conflict ? 'Someone changed this item first. Your version was saved as a copy.' : moved ? 'Item saved' : 'The item is saved, but it could not be put in the folder.');
         });
     }
 
@@ -545,7 +597,7 @@ export class OpPopup extends LightElement {
         return html`<form class="item-form" @submit=${(e: Event) => void (item ? this.saveChanges(e, item) : this.save(e, type))}>
             <op-input name="title" label="Name" required maxlength="200" autofocus .value=${item ? item.name : type.id === 'login' ? this.list?.site ?? '' : ''}></op-input>
             ${type.fields.map((f) => itemInput(f, value(f.name, f.type)))}
-            ${!item && this.list?.folders.length ? html`<op-select name="folder" label="Folder" .options=${this.folderOptions()} .value=${this.folderId ?? 'root'}></op-select>` : nothing}
+            ${this.list?.folders.length ? html`<op-select name="folder" label="Folder" .options=${this.folderOptions()} .value=${(item ? item.folder : this.folderId) ?? 'root'}></op-select>` : nothing}
             ${this.error ? html`<op-notice variant="error">${this.error}</op-notice>` : nothing}
             <op-button type="submit" block ?disabled=${this.busy}>${this.busy ? 'Saving...' : 'Save item'}</op-button></form>`;
     }
@@ -560,6 +612,7 @@ export class OpPopup extends LightElement {
         const title = editing ? (editing.id === null ? 'New folder' : 'Edit folder') : inside ? inside.name : open ? (this.view === 'edit' ? `Edit ${open.type.label.toLowerCase()}` : open.name) : vault ? (this.pending ? (this.pending.update ? 'Update password' : 'Save login') : 'Vault') : adding ? (this.newType ? `New ${this.newType.label.toLowerCase()}` : 'Add item') : this.view === 'settings' ? 'Settings' : this.view === 'generator' ? 'Generator' : this.view === 'never' ? 'Never save for' : 'OwnPass';
 
         return html`<header class="popup-top">${back ? html`<op-icon-button icon="back" label="Back" @click=${() => this.back()}></op-icon-button>` : html`<img src="/icons/icon-48.png" alt="OwnPass">`}<h2>${title}</h2>
+            ${inside ? this.renderFolderMenu(inside) : nothing}
             ${session.status === 'unlocked' ? html`<op-icon-button icon="lock" label="Lock vault" @click=${() => this.act('lock')}></op-icon-button>` : nothing}</header>`;
     }
 
@@ -641,7 +694,8 @@ export class OpPopup extends LightElement {
         const words = this.search.toLowerCase().split(/\s+/).filter(Boolean);
         const found = list.items.filter((i) => words.every((w) => `${i.name} ${i.username}`.toLowerCase().includes(w)));
         const here = words.length ? [] : found.filter((i) => i.matches);
-        const rest = found.filter((i) => !here.includes(i));
+        // Outside a search, what is in a folder is only listed there.
+        const rest = found.filter((i) => !here.includes(i) && (words.length > 0 || i.folder === null));
         // A search looks through the whole vault, also from inside a folder.
         const folder = words.length ? undefined : this.folder;
         const inFolder = folder ? list.items.filter((i) => i.folder === folder.id) : [];
@@ -655,14 +709,12 @@ export class OpPopup extends LightElement {
                 @op-input=${(e: CustomEvent<{ value: string }>) => { this.search = e.detail.value; }}></op-input></div>
             ${error}
             ${folder ? html`${folder.path === folder.name ? nothing : html`<p class="nothing-here">${folder.path}</p>`}
-                ${subfolders.length ? this.renderFolders(subfolders) : nothing}
-                ${inFolder.length ? this.renderList(inFolder) : subfolders.length ? nothing : this.renderNothing('No items in this folder.', 'Add one with the button below, or move one here.')}
-                ${this.renderNewFolder()}`
+                ${this.renderFolders(subfolders)}
+                ${inFolder.length ? html`<h3>Items</h3>${this.renderList(inFolder)}` : subfolders.length ? nothing : this.renderNothing('No items in this folder.', 'Add one with the button below, or move one here.')}`
             : html`${words.length === 0 && list.site ? html`<h3>For ${list.site}</h3>${here.length ? this.renderList(here) : html`<p class="nothing-here">No login saved for this site.
                 ${list.items.some((i) => i.canAddSite && i.hasPassword) ? html`<button type="button" @click=${() => { this.linking = true; this.search = ''; this.error = ''; }}>Use an existing one</button>` : nothing}</p>`}` : nothing}
-            ${subfolders.length ? html`<h3>Folders</h3>${this.renderFolders(subfolders)}${this.renderNewFolder()}` : nothing}
-            ${rest.length ? html`<h3>${words.length ? 'Found' : 'Other items'}</h3>${this.renderList(rest)}` : words.length ? this.renderNothing('No item matches your search.', 'Try another name or username.') : nothing}
-            ${list.foldersAvailable && !words.length && !subfolders.length ? this.renderNewFolder() : nothing}`}`;
+            ${list.foldersAvailable && !words.length ? this.renderFolders(subfolders) : nothing}
+            ${rest.length ? html`<h3>${words.length ? 'Found' : 'Other items'}</h3>${this.renderList(rest)}` : words.length ? this.renderNothing('No item matches your search.', 'Try another name or username.') : nothing}`}`;
     }
 
     /** Choosing a login to use on this website too, such as the one of its sign in page. */
@@ -703,11 +755,11 @@ export class OpPopup extends LightElement {
     }
 
     private renderList(items: ItemSummary[]): TemplateResult {
-        return html`<div class="entries">${items.map((item) => html`<div class="login" data-name=${item.name}>
+        return html`<div class="entries">${items.map((item) => html`<div class="entry login" data-name=${item.name}>
             <button type="button" class="open" @click=${() => void this.openItem(item.id)}>
                 <span class="tile">${this.iconOf(item)}</span><span class="text"><strong>${item.name}</strong><small>${item.username || item.type}</small></span></button>
             ${item.matches ? html`<op-button size="small" data-action="fill" @click=${() => this.fill(item)}>Fill</op-button>` : nothing}
-            ${this.renderCopy(item)}</div>`)}</div>`;
+            ${this.renderItemMenu(item)}</div>`)}</div>`;
     }
 
     private iconOf(item: ItemSummary): unknown {
@@ -720,21 +772,16 @@ export class OpPopup extends LightElement {
         return siteIcon(item.typeId, icon);
     }
 
-    /** One button per item: it copies the only value there is, or asks which one in a menu. */
-    private renderCopy(item: ItemSummary): TemplateResult | typeof nothing {
+    private renderItemMenu(item: ItemSummary): TemplateResult {
         const options: { field: 'username' | 'password' | 'code' | 'primary'; what: string }[] = [];
         if (item.username) options.push({ field: 'username', what: 'Username' });
         if (item.hasPassword) options.push({ field: 'password', what: 'Password' });
         if (item.hasCode) options.push({ field: 'code', what: 'One-time code' });
         if (item.primary) options.push({ field: 'primary', what: item.primary });
-        const [first] = options;
-        if (!first) return nothing;
-        const label = (what: string) => `Copy ${what.toLowerCase()}`;
-        if (options.length === 1) {
-            return html`<op-icon-button icon="copy" label=${label(first.what)} @click=${() => this.copy(item, first.field, first.what)}></op-icon-button>`;
-        }
 
-        return html`<op-menu label=${`Copy from ${item.name}`}>${options.map((o) => html`<button type="button" @click=${() => this.copy(item, o.field, o.what)}>${label(o.what)}</button>`)}</op-menu>`;
+        return html`<op-menu label=${`Actions for ${item.name}`} @click=${showMenu}>${options.map((o) => html`<button type="button" @click=${() => this.copy(item, o.field, o.what)}>Copy ${o.what.toLowerCase()}</button>`)}
+            ${item.canEdit ? html`<button type="button" @click=${() => void this.editItem(item.id)}>Edit</button>` : nothing}
+            <button type="button" danger @click=${() => this.askDelete(item.id)}>${item.owner ? 'Delete' : 'Remove'}</button></op-menu>`;
     }
 }
 

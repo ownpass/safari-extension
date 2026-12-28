@@ -88,6 +88,8 @@ export interface ItemSummary {
     canAddSite: boolean;
     /** The folder it is in, null for none. */
     folder: string | null;
+    canEdit: boolean;
+    owner: boolean;
 }
 
 /** Everything about one item, for when the person opens it. */

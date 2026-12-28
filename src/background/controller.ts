@@ -334,6 +334,7 @@ export class Controller {
                 canAddSite: item.type === 'login' && item.access !== 'view',
                 hasPassword: site.password !== '', hasCode: otp !== undefined,
                 folder: folders.folderOf(item.id),
+                canEdit: item.access !== 'view', owner: item.access === 'owner',
             };
         }).sort((a, b) => Number(b.matches) - Number(a.matches) || a.name.localeCompare(b.name));
         const blocked = await Promise.all([...vault.blocked].map(async ([id, keys]) => ({
